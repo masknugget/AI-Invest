@@ -1,0 +1,1913 @@
+openapi: 3.0.3
+info:
+  title: 智能股票分析平台（TickStockPanel）API
+  description: |
+    从 15 张产品原型推导的接口契约，覆盖四大功能域：智能看板、预警中心、专题分析、技能与专家。
+    对应系统架构图 L1–L7：L2 接入层（REST API + WebSocket + JWT 鉴权）、L3 应用服务层、
+    L4 智能能力层（专家技能 / 指标解读引擎 / 深度报告生成）、L5 数据访问与集成层（iFinD MCP / ashare-mcp / 妙想·聚源）。
+
+    ## 通用约定
+    - Base URL：`/api/v1`，所有请求需携带 `Authorization: Bearer <JWT>`。
+    - 时间格式：ISO 8601（`2026-11-26T14:31:00+08:00`）；日期格式 `YYYY-MM-DD`。
+    - 行情时区按市场区分（A股/港股 Asia/Shanghai，美股 America/New_York），响应体统一携带 `data_time` 与 `timezone` 字段。
+    - 金额单位：人民币元 / 美元（随市场），体积类指标百分比为小数（0.156 = 15.6%）。
+
+    ## 异步任务模式
+    报告生成、策略回测等慢操作统一走「创建 → 进度 → 结果」三步：
+    1. `POST` 创建任务，返回 `task_id` 与初始状态（HTTP 202）。
+    2. 进度通过 WebSocket `/ws/tasks` 广播（queued / running / done / failed，含百分比与预计剩余时间），
+       前端也可用 `GET /analysis/tasks/{task_id}` 轮询兜底。
+    3. 完成后凭 `task_id` 读取产物（如 `GET /reports/{section_id}`）。
+    配额与并发在服务端校验（如分析任务 10 只/天），超限返回 429。
+
+    ## WebSocket 通道（OpenAPI 不覆盖，列出约定）
+    | 通道 | 方向 | 内容 |
+    |---|---|---|
+    | `/ws/quotes` | server→client | 订阅股票的实时行情推送（自选列表、详情页头部） |
+    | `/ws/tasks` | server→client | 分析任务 / 回测任务进度广播（队列位置、百分比、ETA） |
+    | `/ws/dashboard` | server→client | 看板指标卡片实时刷新 |
+    | `/ws/alerts` | server→client | 预警触发通知（含归因摘要，已应用合并推送与静默时段规则） |
+
+    ## 数据面与智能面分离
+    行情、财报等事实数据一律经 L5 连接器路由（BYOK 密钥，AES-GCM 加密存储）；
+    LLM 仅做翻译与归因，取不到数据时返回 424 并引导用户配置连接器，禁止用模型记忆补答。
+  version: 0.1.0
+  contact:
+    name: TickStockPanel 架构组
+servers:
+  - url: https://api.tickstock.example.com/api/v1
+    description: 生产环境
+security:
+  - bearerAuth: []
+tags:
+  - name: 行情数据
+    description: 股票搜索、行情快照、财报原始数据（L5 统一行情接入）
+  - name: 自选池
+    description: 建池、分组、导入持仓、成本盈亏
+  - name: 预警
+    description: 自然语言解析、条件创建、历史胜率回测、触发流水
+  - name: 分析任务
+    description: 报告生成任务队列（10 只/天配额，WS 进度广播）
+  - name: 报告
+    description: 九大专项 / 完整报告 / 白话解读，白话·专业双版本，数字可回溯
+  - name: 复盘日报
+    description: 收盘自动生成的盘后复盘与隔夜复盘
+  - name: 智能看板
+    description: 市场概览、板块、情绪雷达、异动监控，卡片可配置
+  - name: 对话助手
+    description: 看板助手 / 对话式建预警 / 专家对话的统一入口（六步链路留痕）
+  - name: 技能
+    description: 官方技能启停、发现区、审计日志
+  - name: 套件
+    description: 场景化一键装齐（事务式安装，失败整体回滚）
+  - name: 连接器
+    description: BYOK 数据源授权、连接测试、数据质量与健康度
+  - name: 模拟盘Bot
+    description: NL→DSL 白盒编译、回测、模拟盘运行与熔断
+  - name: 条件单
+    description: 券商通道条件单（首单人工确认，平台不触碰资金）
+  - name: 专家团队
+    description: 专家列表、人格化对话（禁区清单 system prompt）
+  - name: 会诊
+    description: 团长路由拆题、并行作答、闸门拦截、consult_records 留痕
+  - name: 通知设置
+    description: 合并推送、静默时段、智能降噪、每日摘要
+  - name: 分享
+    description: 专家分享卡片传播统计
+paths:
+  /stocks/search:
+    get:
+      tags: [行情数据]
+      summary: 股票搜索（代码 / 拼音 / 简称）
+      description: 搜索框 450ms 防抖调用；支持代码、拼音首字母、简称模糊匹配；标注上市状态与行情数据缺失情况（如新三板"行情数据暂缺"）。
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+          description: 搜索词，如「茅台」「mt」「600519」
+        - name: limit
+          in: query
+          schema: { type: integer, default: 10, maximum: 20 }
+      responses:
+        '200':
+          description: 匹配结果列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer, example: 3 }
+                  source: { type: string, example: 腾讯行情 }
+                  results:
+                    type: array
+                    items: { $ref: '#/components/schemas/StockSearchResult' }
+
+  /quotes/batch:
+    get:
+      tags: [行情数据]
+      summary: 批量行情快照（自选列表首屏）
+      description: 一次拉取多只股票最新价与涨跌幅；此后由 `/ws/quotes` 推送增量刷新。
+      parameters:
+        - name: codes
+          in: query
+          required: true
+          schema: { type: string }
+          description: 逗号分隔代码，如 `600519.SH,00700.HK`
+          example: 600519.SH,00700.HK
+      responses:
+        '200':
+          description: 批量快照
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data_time: { type: string, format: date-time }
+                  timezone: { type: string, example: Asia/Shanghai }
+                  quotes:
+                    type: array
+                    items: { $ref: '#/components/schemas/StockQuote' }
+
+  /stocks/{code}/quote:
+    get:
+      tags: [行情数据]
+      summary: 单股行情与估值快照（个股详情页头部）
+      parameters:
+        - $ref: '#/components/parameters/StockCode'
+      responses:
+        '200':
+          description: 快照（含市盈率 TTM、市净率、总市值、52 周区间、已生成报告计数）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StockQuoteDetail' }
+
+  /stocks/{code}/fundamentals:
+    get:
+      tags: [行情数据]
+      summary: 财务原始数据（报告数字回溯）
+      description: 报告中每个蓝色数字标签点击后回溯到原始报表；来源东方财富 F10 财务三表，2021–2025 逐期 17 项指标。数据经 L5 连接器路由，禁止 LLM 记忆补答。
+      parameters:
+        - $ref: '#/components/parameters/StockCode'
+        - name: source
+          in: query
+          schema: { type: string, enum: [f10, ifind], default: f10 }
+        - name: indicators
+          in: query
+          schema: { type: string }
+          description: 逗号分隔指标码，缺省返回全部 17 项
+          example: roe, gross_margin, ocf_to_np, dividend_payout
+        - name: periods
+          in: query
+          schema: { type: string, example: '2021,2022,2023,2024,2025E' }
+      responses:
+        '200':
+          description: 逐期指标表
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Fundamentals' }
+        '424':
+          $ref: '#/components/responses/DataUnavailable'
+
+  /stocks/{code}/reports/status:
+    get:
+      tags: [报告]
+      summary: 个股报告生成状态汇总（详情页「已生成 5/10」）
+      parameters:
+        - $ref: '#/components/parameters/StockCode'
+      responses:
+        '200':
+          description: 完整报告 + 九大专项状态
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  full_report: { $ref: '#/components/schemas/ReportRef' }
+                  generated: { type: integer, example: 5 }
+                  total: { type: integer, example: 10 }
+                  sections:
+                    type: array
+                    items: { $ref: '#/components/schemas/SectionStatus' }
+
+  /watchlist:
+    get:
+      tags: [自选池]
+      summary: 自选列表（含分组过滤与报告状态列）
+      parameters:
+        - name: group
+          in: query
+          schema: { type: string, example: 持仓 }
+        - name: page
+          in: query
+          schema: { type: integer, default: 1 }
+        - name: page_size
+          in: query
+          schema: { type: integer, default: 10 }
+      responses:
+        '200':
+          description: 列表 + 每只股票的行情快照、成本盈亏、报告计数、预警数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer, example: 28 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/WatchItem' }
+    post:
+      tags: [自选池]
+      summary: 添加自选（搜索建池「+加自选」）
+      description: 幂等；重复添加返回 200 且 `already_exists=true`；本地偏好同步完成后返回。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: { type: string, example: 600519.SH }
+                group: { type: string, example: 行业观察 }
+                remark: { type: string, description: '备注（联动预警）', example: 缩量回踩才接 }
+      responses:
+        '200':
+          description: 添加结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  added: { type: boolean, example: true }
+                  already_exists: { type: boolean, example: false }
+                  message: { type: string, example: 已加入自选，已同步本机偏好 }
+
+  /watchlist/{code}:
+    delete:
+      tags: [自选池]
+      summary: 移除自选
+      parameters:
+        - $ref: '#/components/parameters/StockCode'
+      responses:
+        '204': { description: 已移除 }
+
+  /watchlist/groups:
+    put:
+      tags: [自选池]
+      summary: 管理分组（重命名 / 排序 / 新建 / 删除）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                groups:
+                  type: array
+                  items:
+                    type: object
+                    required: [name]
+                    properties:
+                      name: { type: string }
+                      order: { type: integer }
+      responses:
+        '200': { description: 已保存 }
+
+  /watchlist/import:
+    post:
+      tags: [自选池]
+      summary: 导入持仓
+      description: 从券商对账单 / 手工录入导入持仓，用于成本盈亏与持仓诊断。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                positions:
+                  type: array
+                  items:
+                    type: object
+                    required: [code, cost, shares]
+                    properties:
+                      code: { type: string, example: 600036.SH }
+                      cost: { type: number, example: 12.90 }
+                      shares: { type: integer, example: 1000 }
+      responses:
+        '200':
+          description: 导入结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  imported: { type: integer, example: 6 }
+                  skipped: { type: array, items: { type: string } }
+
+  /portfolio:
+    get:
+      tags: [自选池]
+      summary: 持仓与成本（成本/盈亏列数据源）
+      responses:
+        '200':
+          description: 持仓列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  positions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: { type: string }
+                        cost: { type: number }
+                        shares: { type: integer }
+                        pnl_pct: { type: number, example: 5.3 }
+
+  /alerts/parse:
+    post:
+      tags: [预警]
+      summary: 自然语言解析为预警条件（「AI 解析」）
+      description: |
+        LLM 把「招商银行接近 20 日线时叫我」编译为条件树，附 AI 建议（容差、有效期、预计触发频率、历史胜率引用），
+        需用户确认后才创建，不会静默生效。解析失败（如命中买卖指令意图）返回 422 并给引导文案。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, example: 招商银行接近 20 日线时叫我 }
+      responses:
+        '200':
+          description: 解析结果（待确认）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertParseResult' }
+        '422':
+          $ref: '#/components/responses/IntentRejected'
+
+  /alerts/backtest:
+    get:
+      tags: [预警]
+      summary: 历史胜率回测（统计计算，非 AI 生成）
+      description: 基于近一年日线直接查行情库计算：触发次数、触发后 10 日上涨概率、单次收益分布。与模拟盘回测共用同一规则引擎。
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema: { type: string, example: 600036.SH }
+        - name: condition
+          in: query
+          required: true
+          schema: { type: string }
+          description: 条件树 JSON（与 /alerts/parse 输出同构）
+      responses:
+        '200':
+          description: 回测统计
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertBacktest' }
+
+  /alerts:
+    post:
+      tags: [预警]
+      summary: 确认创建预警
+      description: 支持固定价格 / 均线 / BOLL / 量能异动（二期）条件类型、有效期、触发后动作（自动暂停 / 自动删除 / 一键续设）、复合条件 AND、触发次数上限。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertRuleInput' }
+      responses:
+        '201':
+          description: 已创建
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertRule' }
+    get:
+      tags: [预警]
+      summary: 预警规则列表（右侧「预警规则 生效中 6 条」）
+      responses:
+        '200':
+          description: 规则列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  active: { type: integer, example: 6 }
+                  rules:
+                    type: array
+                    items: { $ref: '#/components/schemas/AlertRule' }
+
+  /alerts/{alertId}/toggle:
+    put:
+      tags: [预警]
+      summary: 预警启停开关
+      parameters:
+        - $ref: '#/components/parameters/AlertId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200': { description: 已更新 }
+
+  /alerts/{alertId}:
+    delete:
+      tags: [预警]
+      summary: 删除预警
+      parameters:
+        - $ref: '#/components/parameters/AlertId'
+      responses:
+        '204': { description: 已删除 }
+
+  /alerts/triggers:
+    get:
+      tags: [预警]
+      summary: 预警触发流水（「今日触发 4 条」）
+      parameters:
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+        - name: verdict
+          in: query
+          schema: { type: string, enum: [有效, 观察中, 失效] }
+      responses:
+        '200':
+          description: 触发记录（含归因摘要）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer, example: 4 }
+                  triggers:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: { type: string, example: '14:02' }
+                        title: { type: string, example: 招商银行 触发「回踩 MA20」 }
+                        detail: { type: string }
+                        verdict: { type: string, enum: [有效, 观察中, 失效] }
+
+  /analysis/config:
+    get:
+      tags: [分析任务]
+      summary: 读取分析配置（沿用原「单股分析」工作台配置）
+      responses:
+        '200':
+          description: 配置回显
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalysisConfig' }
+    put:
+      tags: [分析任务]
+      summary: 修改分析配置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AnalysisConfig' }
+      responses:
+        '200': { description: 已保存 }
+
+  /analysis/tasks:
+    post:
+      tags: [分析任务]
+      summary: 创建分析任务（「运行分析」）
+      description: |
+        批量上限 10 只/天，服务端做并发配额与优先级校验，超限返回 429。
+        创建成功返回 task_id，进度经 `/ws/tasks` 广播（排队位置、百分比、ETA）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, sections]
+              properties:
+                code: { type: string, example: 600519.SH }
+                analysis_date: { type: string, format: date, example: '2025-11-26' }
+                language: { type: string, enum: [中文, 英文], default: 中文 }
+                analyst_team:
+                  type: array
+                  items: { type: string, enum: [市场分析师, 基本面分析师, 新闻分析师] }
+                sections:
+                  type: array
+                  description: 要生成的专项，full_report 表示完整报告
+                  items: { type: string, example: '01' }
+                  example: ['01', '03', '05']
+      responses:
+        '202':
+          description: 任务已入队
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalysisTask' }
+        '429':
+          $ref: '#/components/responses/QuotaExceeded'
+    get:
+      tags: [分析任务]
+      summary: 任务列表（「生成队列」卡片，轮询兜底）
+      parameters:
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [queued, running, done, failed] }
+      responses:
+        '200':
+          description: 队列
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  running: { type: integer, example: 2 }
+                  tasks:
+                    type: array
+                    items: { $ref: '#/components/schemas/AnalysisTask' }
+
+  /analysis/tasks/{taskId}:
+    get:
+      tags: [分析任务]
+      summary: 任务详情（含进度百分比与 ETA）
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200':
+          description: 任务状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalysisTask' }
+    post:
+      tags: [分析任务]
+      summary: 取消排队中的任务
+      parameters:
+        - $ref: '#/components/parameters/TaskId'
+      responses:
+        '200': { description: 已取消 }
+
+  /reports/{reportId}:
+    get:
+      tags: [报告]
+      summary: 读取报告（白话版 / 专业版）
+      description: |
+        九大专项单项 600–1000 字，完整报告 2500–4000 字；
+        白话版 450–700 字不堆砌术语。所有数字可回溯（文中指标标签经 /stocks/{code}/fundamentals 溯源）。
+      parameters:
+        - $ref: '#/components/parameters/ReportId'
+        - name: mode
+          in: query
+          schema: { type: string, enum: [plain, pro], default: plain }
+          description: plain=白话版，pro=专业版
+      responses:
+        '200':
+          description: 报告全文
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Report' }
+  /reports/{reportId}/regenerate:
+    post:
+      tags: [报告]
+      summary: 重新生成报告
+      parameters:
+        - $ref: '#/components/parameters/ReportId'
+      responses:
+        '202':
+          description: 重新生成任务已入队
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalysisTask' }
+
+  /reports/{reportId}/export:
+    post:
+      tags: [报告]
+      summary: 导出 PDF
+      parameters:
+        - $ref: '#/components/parameters/ReportId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mode: { type: string, enum: [plain, pro], default: plain }
+      responses:
+        '200':
+          description: 导出任务受理，完成后返回下载地址
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  export_id: { type: string }
+                  status: { type: string, enum: [processing, done] }
+                  download_url: { type: string, nullable: true }
+
+  /reports/{reportId}/checks:
+    get:
+      tags: [报告]
+      summary: 财务异常自检（「3 项规则」关注/正常）
+      description: 规则引擎输出（如「归母增速高于扣非 3.3pct」），非 LLM 生成。
+      parameters:
+        - $ref: '#/components/parameters/ReportId'
+      responses:
+        '200':
+          description: 自检结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  rules_total: { type: integer, example: 3 }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        rule: { type: string, example: 归母增速高于扣非 3.3pct，主因补助与理财收益 }
+                        status: { type: string, enum: [关注, 正常] }
+                        action: { type: string, example: 设为预警条件 }
+
+  /stocks/{code}/sections/{sectionId}/generate:
+    post:
+      tags: [报告]
+      summary: 单项专项生成（九宫格「生成」按钮）
+      parameters:
+        - $ref: '#/components/parameters/StockCode'
+        - name: sectionId
+          in: path
+          required: true
+          schema: { type: string, enum: ['01', '02', '03', '04', '05', '06', '07', '08', '09'] }
+      responses:
+        '202':
+          description: 单项生成任务已入队
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AnalysisTask' }
+
+  /review/daily:
+    get:
+      tags: [复盘日报]
+      summary: AI 盘后预警复盘（收盘自动生成）
+      parameters:
+        - name: date
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: 复盘（今日触发 / 有效触发 / 失效触发 / 漏触发 四栏）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DailyReview' }
+
+  /review/overnight:
+    get:
+      tags: [复盘日报]
+      summary: AI 隔夜复盘（归因 / 主线 / 资金 / 观察 四栏）
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [us, hk, cn] }
+      responses:
+        '200':
+          description: 隔夜复盘
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DailyReview' }
+
+  /review/weekly/items:
+    post:
+      tags: [复盘日报]
+      summary: 加入本周复盘（报告详情页「把结论变成行动」）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [report_id]
+              properties:
+                report_id: { type: string }
+                note: { type: string }
+      responses:
+        '201': { description: 已加入 }
+
+  /dashboard/markets:
+    get:
+      tags: [智能看板]
+      summary: 市场页签指数卡片（A股 / 港股 / 美股）
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [cn, hk, us] }
+      responses:
+        '200':
+          description: 指数卡片列表（含涨跌幅、成交额、VIX、52 周新高/新低、跨市场速览）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data_time: { type: string, format: date-time }
+                  timezone: { type: string, example: America/New_York }
+                  indices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: 标普 500 }
+                        value: { type: number, example: 6044.88 }
+                        change_pct: { type: number, example: 0.13 }
+
+  /dashboard/sectors:
+    get:
+      tags: [智能看板]
+      summary: 板块表现（ETF 口径，可配置）
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [cn, hk, us] }
+      responses:
+        '200':
+          description: 板块涨跌与成分异动
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  strongest: { type: string, example: 半导体 +2.10% }
+                  weakest: { type: string, example: 能源 -1.80% }
+                  sectors:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: 半导体 SOXX }
+                        change_pct: { type: number, example: 2.1 }
+                        top_movers:
+                          type: array
+                          items: { type: string }
+                          example: [NVDA +3.2%, TSLA -1%]
+
+  /dashboard/sentiment:
+    get:
+      tags: [智能看板]
+      summary: 市场情绪雷达（六维评分 0–100）
+      description: L4 指标解读引擎算分：赚钱效应 / 趋势强度 / 量能配合 / 波动水平 / 风险偏好 / 上涨广度。
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [cn, hk, us] }
+      responses:
+        '200':
+          description: 雷达评分
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  composite: { type: integer, example: 71 }
+                  label: { type: string, example: 偏多上行 }
+                  dimensions:
+                    type: object
+                    properties:
+                      赚钱效应: { type: integer, example: 68 }
+                      趋势强度: { type: integer, example: 72 }
+                      量能配合: { type: integer, example: 52 }
+                      波动水平: { type: integer, example: 66 }
+                      风险偏好: { type: integer, example: 71 }
+                      上涨广度: { type: integer, example: 74 }
+
+  /dashboard/moves:
+    get:
+      tags: [智能看板]
+      summary: 盘中异动监控（大单 / 急涨急跌）
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [cn, hk, us] }
+      responses:
+        '200':
+          description: 异动列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer, example: 31 }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: { type: string, example: '14:23' }
+                        name: { type: string, example: 英伟达 NVDA }
+                        type: { type: string, enum: [大单异动, 急涨急跌] }
+                        detail: { type: string }
+
+  /dashboard/hot:
+    get:
+      tags: [智能看板]
+      summary: 热门股票热度榜（如中概股热度）
+      parameters:
+        - name: market
+          in: query
+          required: true
+          schema: { type: string, enum: [cn, hk, us] }
+      responses:
+        '200':
+          description: 热度榜
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  source: { type: string, example: 纳斯达克中国金龙指数成分股 }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: 拼多多 PDD }
+                        change_pct: { type: number, example: 3.2 }
+
+  /dashboard/config:
+    get:
+      tags: [智能看板]
+      summary: 读取看板卡片配置（可配置指标）
+      responses:
+        '200':
+          description: 卡片配置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DashboardConfig' }
+    put:
+      tags: [智能看板]
+      summary: 保存看板卡片配置（增删改卡片、排序）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DashboardConfig' }
+      responses:
+        '200': { description: 已保存，此后指标经 /ws/dashboard 实时刷新 }
+
+  /chat:
+    post:
+      tags: [对话助手]
+      summary: 统一对话入口（看板助手 / 对话式建预警 / 专家对话）
+      description: |
+        运行时六步链路全程留痕：意图识别 → 依赖校验 → 路由取数（L5 连接器，BYOK）→ 强制打标（来源+数据时点）→ 生成回答 → 输出拼接（免责声明由服务端拼接，不经 LLM）。
+        取不到数据一律拒答并引导配置；命中禁区（预测股价/买卖指令）自动转为事实罗列并记审计。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message]
+              properties:
+                message: { type: string, example: 纳指缩量新高说明什么 }
+                session_id: { type: string, description: 会话标识（专家对话必填），缺省开新会话 }
+                expert_id: { type: string, description: 指定专家时路由到人格化 system prompt }
+                context: { type: string, enum: [dashboard, alert_create, expert], default: dashboard }
+      responses:
+        '200':
+          description: 回答（含引用数据标签）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatReply' }
+        '424':
+          $ref: '#/components/responses/DataUnavailable'
+
+  /skills:
+    get:
+      tags: [技能]
+      summary: 技能列表（官方预装 + 已安装）
+      responses:
+        '200':
+          description: 技能列表（含启停状态、依赖连接器、近 30 天调用次数）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  installed: { type: integer, example: 8 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Skill' }
+
+  /skills/search:
+    get:
+      tags: [技能]
+      summary: 技能发现区搜索（官方 8 技能已全预装，第三方区内测）
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string, example: 预警 }
+      responses:
+        '200':
+          description: 搜索结果（含评分、审核状态）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        name: { type: string, example: 网格交易助手 }
+                        version: { type: string, example: v1.2 }
+                        rating: { type: number, example: 4.6 }
+                        review_status: { type: string, enum: [内测邀请中, 已上架] }
+
+  /skills/{skillId}/toggle:
+    put:
+      tags: [技能]
+      summary: 技能启停（官方预装技能不可卸载，只能启停）
+      parameters:
+        - name: skillId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200': { description: 已更新 }
+
+  /skills/audit-logs:
+    get:
+      tags: [技能]
+      summary: 审计日志（最近调用，谁/何时/哪个技能/哪个连接器/什么数据）
+      parameters:
+        - name: skill_id
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 20 }
+      responses:
+        '200':
+          description: 审计记录（保留 3 年可导出）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: { type: string, example: '14:32:05' }
+                        skill: { type: string, example: 个股速读 }
+                        connector: { type: string, example: iFinD }
+                        data_time: { type: string, example: '2026-11-20' }
+                        result: { type: string, example: 成功 }
+                        latency_ms: { type: integer, example: 900 }
+
+  /bundles:
+    get:
+      tags: [套件]
+      summary: 套件列表（场景化一键装齐：盯盘 / 投研 / 纪律）
+      responses:
+        '200':
+          description: 套件列表（含内含技能、连接器依赖、BYOK 引导标记）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Bundle' }
+
+  /bundles/{bundleId}/install:
+    post:
+      tags: [套件]
+      summary: 一键安装套件（事务式，任一失败整体回滚）
+      description: 顺序：启用免费行情源 → 逐个校验技能 schema/依赖/能力声明 → 依赖预检（缺失连接器给配置引导）→ BYOK 项生成引导。全程 < 5s。
+      parameters:
+        - name: bundleId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 安装结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, example: true }
+                  steps:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        step: { type: string, example: 启用免费行情源 }
+                        status: { type: string, enum: [ok, skipped, failed, rolled_back] }
+        '422':
+          description: 安装失败，已全部回滚，不留半成品
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /bundles/{bundleId}:
+    delete:
+      tags: [套件]
+      summary: 卸载套件（保留用户预警、复盘等个人数据）
+      parameters:
+        - name: bundleId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: 已卸载 }
+
+  /connectors:
+    get:
+      tags: [连接器]
+      summary: 连接器列表（iFinD MCP / ashare-mcp / 妙想·聚源 / 恒生聚源）
+      responses:
+        '200':
+          description: 连接器状态（已连接/未配置/已启用兜底、延迟、覆盖市场、今日成功率）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Connector' }
+    post:
+      tags: [连接器]
+      summary: 添加连接器（BYOK 粘贴密钥 / 扫码授权）
+      description: 密钥 AES-GCM 加密存储、仅服务端内存瞬时解密、日志不落明文；连续失败 3 次暂停测试 10 分钟。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, credential]
+              properties:
+                type: { type: string, enum: [ifind_mcp, ashare_mcp, miaoxiang, hengsheng] }
+                credential: { type: string, description: 密钥 sk-...（仅服务端内存解密） }
+                auth_mode: { type: string, enum: [paste, scan_qr], default: paste }
+      responses:
+        '201':
+          description: 已创建（需通过 /connectors/test 后才生效）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Connector' }
+
+  /connectors/test:
+    post:
+      tags: [连接器]
+      summary: 连接测试（延迟 / 额度 / 覆盖校验 4/4 类数据）
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [connector_id]
+              properties:
+                connector_id: { type: string }
+      responses:
+        '200':
+          description: 测试结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  latency_ms: { type: number, example: 800 }
+                  quota_check: { type: string, example: 额度正常，覆盖校验通过（4/4 类数据） }
+                  failures_in_row: { type: integer, example: 0 }
+
+  /connectors/{connectorId}:
+    delete:
+      tags: [连接器]
+      summary: 撤销授权（依赖它的技能自动停用并提示）
+      parameters:
+        - name: connectorId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: 已撤销，密钥即刻失效 }
+
+  /connectors/quality:
+    get:
+      tags: [连接器]
+      summary: 今日数据质量（调用量 / 成功率 / 平均延迟 / 状态）
+      responses:
+        '200':
+          description: 各连接器质量报表（滚动窗口统计，每 100 次调用刷新）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        connector: { type: string, example: iFinD MCP }
+                        calls: { type: integer, example: 412 }
+                        success_rate: { type: number, example: 99.2 }
+                        avg_latency_ms: { type: integer, example: 900 }
+                        status: { type: string, enum: [正常, 正常（兜底）, 未配置] }
+
+  /connectors/routing:
+    get:
+      tags: [连接器]
+      summary: 数据源路由优先级（精确源优先，付费源全不可用时降级免费源并强制标注）
+      responses:
+        '200':
+          description: 路由表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  routes:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        data_type: { type: string, example: 财务精确数据 }
+                        primary: { type: string, example: iFinD MCP }
+                        fallback: { type: string, example: ashare 免费源（延迟 15 分钟，回答强制标注） }
+                        fallback_enabled: { type: boolean, example: true }
+
+  /bots:
+    get:
+      tags: [模拟盘Bot]
+      summary: 我的 Bot 列表（绿=模拟盘，红框=实盘条件单）
+      responses:
+        '200':
+          description: Bot 列表（模拟收益、最大回撤、交易胜率、已运行天数、状态）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer, example: 4 }
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Bot' }
+    post:
+      tags: [模拟盘Bot]
+      summary: 确认白盒创建 Bot（进模拟盘，初始虚拟资金 ¥100,000）
+      description: 仅在用户确认白盒预览（DSL 可读、可解释、可回测）后创建；合规前置校验强制（拒绝「保证收益」「稳赚」类表述与目标价信号）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, dsl]
+              properties:
+                name: { type: string, example: 均线趋势跟踪 · 招商银行 }
+                dsl: { type: string, description: StrategyDSL JSON，由 /bots/compile 产出 }
+                initial_cash: { type: number, default: 100000 }
+      responses:
+        '201':
+          description: 已创建并进入模拟盘
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Bot' }
+
+  /bots/compile:
+    post:
+      tags: [模拟盘Bot]
+      summary: NL→StrategyDSL 白盒编译（「AI 编译」）
+      description: 输出白盒 DSL（meta + rules + 风控块），附编译审阅：冲突消解（同 bar 多规则按优先级执行一条）、合规前置校验、优化建议（一键采纳）。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, example: 20 日线上方持有，跌破减半，回踩缩量接回 }
+      responses:
+        '200':
+          description: 编译结果（需人工确认后才创建）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  dsl: { type: string, description: StrategyDSL JSON，可读可导出 }
+                  rules:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        priority: { type: integer, example: 1 }
+                        when: { type: string, example: 收盘价 > MA20 且 量比 > 1.5 }
+                        action: { type: string, example: 买入 30% }
+                  review:
+                    type: object
+                    properties:
+                      conflict_resolution: { type: string, example: 规则 2 与 3 可能同 bar 触发，已按优先级 2 > 3 排序 }
+                      compliance: { type: string, example: 不含收益承诺类表述，通过 }
+                      suggestion: { type: string, example: 为规则 3 增加冷却 5 根 K 线，最大回撤可由 -4.6% 降至 -5.9% }
+        '422':
+          $ref: '#/components/responses/IntentRejected'
+
+  /bots/{botId}:
+    get:
+      tags: [模拟盘Bot]
+      summary: Bot 详情（收益曲线、持仓、熔断状态、模拟→实盘转化进度）
+      parameters:
+        - name: botId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Bot' }
+
+  /bots/{botId}/equity:
+    get:
+      tags: [模拟盘Bot]
+      summary: 收益曲线（策略 vs 基准，近 60 交易日）
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+      responses:
+        '200':
+          description: 逐日净值
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  series:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        date: { type: string, example: '2026-11-25' }
+                        strategy: { type: number, example: 12.4 }
+                        benchmark: { type: number, example: 3.2 }
+
+  /bots/{botId}/positions:
+    get:
+      tags: [模拟盘Bot]
+      summary: 当前持仓与资金（模拟）
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+      responses:
+        '200':
+          description: 持仓与资金
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_assets: { type: number, example: 112400 }
+                  cash: { type: number, example: 46200 }
+                  position_pct: { type: number, example: 58.9 }
+                  positions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        code: { type: string }
+                        shares: { type: integer }
+                        cost: { type: number }
+                        market_value: { type: number }
+                        pnl_pct: { type: number }
+
+  /bots/{botId}/logs:
+    get:
+      tags: [模拟盘Bot]
+      summary: 执行日志（逐笔 AI 解释，不直接下单）
+      description: 全部下单动作写入 operation_logs，可回放审计；模拟盘日志与实盘条件单日志分库存储。
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+        - name: type
+          in: query
+          schema: { type: string, enum: [成交, 跳过, 风控, 熔断] }
+      responses:
+        '200':
+          description: 日志列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        time: { type: string, example: '11-25 14:32' }
+                        title: { type: string, example: '招商银行 500 股 @34.85（市值 ¥17,425）' }
+                        action: { type: string, example: 减仓 }
+                        rule: { type: string, example: 规则 2 · 已执行 }
+                        ai_explain: { type: string }
+
+  /bots/{botId}/pause:
+    post:
+      tags: [模拟盘Bot]
+      summary: 暂停
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+      responses:
+        '200': { description: 已暂停 }
+  /bots/{botId}/resume:
+    post:
+      tags: [模拟盘Bot]
+      summary: 恢复
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+      responses:
+        '200': { description: 已恢复 }
+  /bots/{botId}/kill:
+    post:
+      tags: [模拟盘Bot]
+      summary: 终止（kill 后不可恢复，记录 operation_logs）
+      parameters:
+        - $ref: '#/components/parameters/BotId'
+      responses:
+        '200': { description: 已终止 }
+
+  /orders:
+    post:
+      tags: [条件单]
+      summary: 提交券商通道条件单（高频条件单 · 券商执行）
+      description: 首单需 App 内人工点击确认，之后该条件单自动执行；平台不接触资金，条件单由券商柜台执行，资金零接触。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, condition, broker]
+              properties:
+                code: { type: string, example: 600036.SH }
+                condition: { type: string, description: 条件树 JSON }
+                broker: { type: string, example: 券商柜台 }
+                quantity: { type: integer, example: 500 }
+      responses:
+        '202':
+          description: 已受理（首单待人工确认）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  order_id: { type: string }
+                  status: { type: string, enum: [待首单人工确认, 已生效, 券商执行中] }
+
+  /experts:
+    get:
+      tags: [专家团队]
+      summary: 专家列表（按场景找人：盯盘交易 / 复盘研究 / 持仓诊断 / 宏观策略）
+      responses:
+        '200':
+          description: 专家列表（人格底线全员写死：不预测股价、不承诺收益、不给买卖指令）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total: { type: integer, example: 6 }
+                  scenarios:
+                    type: array
+                    items: { type: string }
+                  experts:
+                    type: array
+                    items: { $ref: '#/components/schemas/Expert' }
+
+  /experts/{expertId}/sessions:
+    post:
+      tags: [专家团队]
+      summary: 新建专家会话（同一专家可建多个会话，上下文互不串扰）
+      parameters:
+        - name: expertId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '201':
+          description: 会话已创建（开场白由 openings 配置生成，会话级上下文独立）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  session_id: { type: string }
+                  opening: { type: string }
+
+  /consults:
+    post:
+      tags: [会诊]
+      summary: 发起团队会诊（团长路由拆题并行作答）
+      description: |
+        流程：团长把问题拆成子问题路由给合适成员（上下文互不共享）→ 成员并行作答并标注立场倾向与数据来源 →
+        闸门拦截与事实不符的「一致结论」强制重写 → 团长汇总，分歧强制呈现、禁止虚假共识 → 全流程落 consult_records 可追溯。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [team_id, question]
+              properties:
+                team_id: { type: string, example: 交易分析团队 }
+                question: { type: string, example: 最近市场涨了不少，账户也回血了，要不要减仓？ }
+                holdings:
+                  type: array
+                  items: { type: string }
+                  example: [招商银行, 中国平安]
+      responses:
+        '202':
+          description: 会诊已发起（进度 3/3、成员作答、团长汇总逐步经 WS 推送）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Consult' }
+
+  /consults/{consultId}:
+    get:
+      tags: [会诊]
+      summary: 会诊详情（子问题路由、成员作答、分歧呈现、闸门记录、团长汇总）
+      parameters:
+        - name: consultId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: 会诊记录
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Consult' }
+
+  /notification/settings:
+    get:
+      tags: [通知设置]
+      summary: 读取通知设置（合并推送 / 静默时段 / 智能降噪 / 每日摘要）
+      responses:
+        '200':
+          description: 设置
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationSettings' }
+    put:
+      tags: [通知设置]
+      summary: 保存通知设置
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationSettings' }
+      responses:
+        '200': { description: 已保存 }
+
+  /share/stats:
+    get:
+      tags: [分享]
+      summary: 分享卡片传播统计（分享即获客漏斗）
+      responses:
+        '200':
+          description: 本周漏斗
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  shared: { type: integer, example: 1204 }
+                  opened: { type: integer, example: 419 }
+                  installed: { type: integer, example: 68 }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  parameters:
+    StockCode:
+      name: code
+      in: path
+      required: true
+      schema: { type: string }
+      description: 股票代码（带市场后缀），如 600519.SH / 00700.HK / NVDA
+      example: 600519.SH
+    AlertId:
+      name: alertId
+      in: path
+      required: true
+      schema: { type: string }
+    TaskId:
+      name: taskId
+      in: path
+      required: true
+      schema: { type: string }
+    ReportId:
+      name: reportId
+      in: path
+      required: true
+      schema: { type: string }
+    BotId:
+      name: botId
+      in: path
+      required: true
+      schema: { type: string }
+  responses:
+    DataUnavailable:
+      description: 数据不可用（连接器未配置 / 额度不足 / 网络不可达）——一律拒答并引导配置，禁止用模型记忆补答
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: DATA_UNAVAILABLE
+            message: 行情连接器未启用，取不到数据时不回答。请前往「技能中心 · 连接器」一键启用免费行情源或配置 BYOK 密钥。
+            guide: connector_setup
+    QuotaExceeded:
+      description: 超出配额（如分析任务 10 只/天）
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: QUOTA_EXCEEDED
+            message: 批量分析最多 10 只/天，今日额度已用完。可夜间自动补齐缺失报告，或明日再试。
+    IntentRejected:
+      description: 意图被拒绝（命中禁区或无法解析），返回引导文案而非执行
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            code: INTENT_REJECTED
+            message: 预警是条件触发的事实通知，不预测股价。输入「跌到某价时叫我」可被引导改为条件式预警。
+  schemas:
+    Error:
+      type: object
+      properties:
+        code: { type: string, example: DATA_UNAVAILABLE }
+        message: { type: string }
+        guide: { type: string, nullable: true }
+        trace_id: { type: string }
+    StockSearchResult:
+      type: object
+      properties:
+        code: { type: string, example: 600519.SH }
+        name: { type: string, example: 贵州茅台 }
+        industry: { type: string, example: 白酒 }
+        market_status: { type: string, enum: [已上市, 未上市, 主题指数] }
+        listed_years: { type: integer, nullable: true, example: 25 }
+        quote_missing: { type: boolean, example: false, description: 行情数据是否缺失（如新三板） }
+    StockQuote:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+        price: { type: number, example: 1521.0 }
+        change_pct: { type: number, example: 0.06 }
+    StockQuoteDetail:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+        price: { type: number, example: 1521.0 }
+        change: { type: number, example: -6.41 }
+        change_pct: { type: number, example: -0.42 }
+        pe_ttm: { type: number, example: 22.8 }
+        pb: { type: number, example: 8.9 }
+        market_cap: { type: string, example: 1.91万亿 }
+        week52_range: { type: string, example: 1388 – 1787 }
+        reports_generated: { type: integer, example: 5 }
+        reports_total: { type: integer, example: 10 }
+        in_watchlist: { type: boolean, example: true }
+        data_time: { type: string, format: date-time }
+        timezone: { type: string, example: Asia/Shanghai }
+    Fundamentals:
+      type: object
+      properties:
+        source: { type: string, example: 东方财富 F10 财务三表 }
+        data_time: { type: string, example: 2026-11-25 收盘 }
+        indicator_count: { type: integer, example: 17 }
+        periods: { type: array, items: { type: string }, example: ['2021', '2022', '2023', '2024', '2025E'] }
+        rows:
+          type: array
+          items:
+            type: object
+            properties:
+              indicator: { type: string, example: ROE（摊薄） }
+              unit: { type: string, example: '%' }
+              values: { type: array, items: { type: number }, example: [30.1, 31.8, 34.2, 33.9, 31.2] }
+    WatchItem:
+      type: object
+      properties:
+        code: { type: string }
+        name: { type: string }
+        price: { type: number }
+        change_pct: { type: number }
+        turnover: { type: string, example: 0.3% }
+        dist_ma20: { type: string, example: -2.8% }
+        boll_position: { type: string, example: 下轨附近 }
+        cost: { type: number, nullable: true }
+        pnl_pct: { type: number, nullable: true, example: 5.3 }
+        remark: { type: string, nullable: true, example: 缩量回踩才接 }
+        alerts: { type: integer, example: 1 }
+        reports_status: { type: string, example: 已生成 4/9 份 }
+    AlertParseResult:
+      type: object
+      properties:
+        status: { type: string, example: 解析结果 · 请确认后创建 }
+        stock: { type: string, example: 招商银行 600036 }
+        condition_type: { type: string, enum: [固定价格, 均线, BOLL, 量能异动] }
+        params: { type: object, example: { ma: MA20, tolerance: ±1.5% } }
+        validity: { type: string, example: 30 天 }
+        ai_suggestion: { type: string, example: 近 20 日日均振幅 2.4%，建议阈值放宽至 ±2.0%；按当前阈值预计每周触发约 2 次 }
+        history_hint: { type: string, example: 近一年缩量回踩 MA20 共 11 次，10 日内上涨概率 62%（历史统计，不代表未来表现） }
+        needs_confirmation: { type: boolean, example: true }
+    AlertRuleInput:
+      type: object
+      required: [code, condition_type, params]
+      properties:
+        code: { type: string }
+        condition_type: { type: string, enum: [固定价格, 均线, BOLL, 量能异动] }
+        params: { type: object, example: { ma: MA20, direction: 接近, tolerance: ±1.5% } }
+        validity: { type: string, enum: [单次, 7 天, 30 天, 长期有效] }
+        action_on_trigger: { type: string, enum: [自动暂停, 自动删除, 一键续设] }
+        trigger_limit: { type: string, example: 5 次/日 }
+        composite:
+          type: object
+          nullable: true
+          properties:
+            logic: { type: string, enum: [AND, OR] }
+            conditions: { type: array, items: { type: object } }
+    AlertRule:
+      type: object
+      properties:
+        id: { type: string }
+        title: { type: string, example: 招商银行 · 回踩 MA20 ±1.5% 且缩量 }
+        kind: { type: string, example: 复合 }
+        status: { type: string, example: 生效中 }
+        meta: { type: string, example: 复合条件 · 30 天有效 · 今日已触发 1 次 }
+        enabled: { type: boolean }
+    AlertBacktest:
+      type: object
+      properties:
+        stat_note: { type: string, example: 统计计算 · 非 AI 生成 }
+        trigger_count_1y: { type: integer, example: 11 }
+        recent_note: { type: string, example: 含 1 次假突破（±0） }
+        win_rate_10d: { type: integer, example: 62 }
+        win_note: { type: string, example: 11 次中 7 次上涨 }
+        avg_return_10d: { type: string, example: 平均 10 日收益 +4.1%，最大回撤后 30 日回本概率 55.6% }
+        distribution:
+          type: array
+          items: { type: integer }
+          description: 每次触发后 10 日收益分布（红柱上涨/绿柱下跌）
+        backtest_range: { type: string, example: 2024-11-26 – 2025-11-25 }
+    AnalysisConfig:
+      type: object
+      properties:
+        preset: { type: string, example: 沿用原「单股分析」工作台配置 }
+        code: { type: string, example: '600519' }
+        analysis_date: { type: string, format: date, example: '2025-11-26' }
+        language: { type: string, example: 中文 }
+        analyst_team: { type: array, items: { type: string }, example: [市场分析师, 基本面分析师, 新闻分析师] }
+    AnalysisTask:
+      type: object
+      properties:
+        task_id: { type: string }
+        code: { type: string, example: 600519.SH }
+        title: { type: string, example: 03 商业模式 · 贵州茅台 }
+        status: { type: string, enum: [queued, running, done, failed, cancelled] }
+        progress_pct: { type: integer, example: 62 }
+        eta: { type: string, nullable: true, example: 排队中 · 预计 2 分钟 }
+        result_ref: { type: string, nullable: true, description: 完成后指向报告 ID }
+        created_at: { type: string, format: date-time }
+    SectionStatus:
+      type: object
+      properties:
+        id: { type: string, example: '01' }
+        name: { type: string, example: 财务分析 }
+        summary: { type: string, example: ROE 31% · 现金流优 }
+        status: { type: string, enum: [已生成, 生成中, 排队中, 未生成] }
+    ReportRef:
+      type: object
+      properties:
+        length_range: { type: string, example: 2500-4000 字 }
+        status: { type: string, example: 已生成 }
+        generated_at: { type: string, example: 11-26 09:47 }
+    Report:
+      type: object
+      properties:
+        report_id: { type: string }
+        code: { type: string }
+        section: { type: string, example: '01 · 财务分析' }
+        mode: { type: string, enum: [plain, pro] }
+        status: { type: string, example: 已生成 }
+        generated_at: { type: string, example: 11-26 09:47 }
+        word_count: { type: integer, example: 860 }
+        conclusion: { type: string, description: 一句话结论 }
+        body_markdown: { type: string, description: 正文，含可回溯数字标签 }
+        data_sources: { type: array, items: { type: string }, example: [腾讯行情, 东方财富 F10 财务三表（17 项指标）· 2021-2025 年报与公告] }
+        traceable: { type: boolean, example: true, description: 全部数字可回溯至原始报表 }
+    DailyReview:
+      type: object
+      properties:
+        title: { type: string, example: AI 盘后预警复盘 · 11-25 }
+        generated_at: { type: string, example: 2025-11-25 15:35 }
+        auto_generated: { type: boolean, example: true }
+        columns:
+          type: object
+          properties:
+            今日触发: { type: string }
+            有效触发: { type: string }
+            失效触发: { type: string }
+            漏触发: { type: string }
+        disclaimer: { type: string, example: 数据时点 2025-11-25 收盘，仅供信息管理，不构成投资建议 }
+    DashboardConfig:
+      type: object
+      properties:
+        cards:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, example: sentiment_radar }
+              title: { type: string, example: 市场情绪雷达 · 美股 }
+              market: { type: string, enum: [cn, hk, us] }
+              refresh: { type: string, example: 实时 }
+              order: { type: integer }
+    ChatReply:
+      type: object
+      properties:
+        session_id: { type: string }
+        answer_markdown: { type: string }
+        citations:
+          type: array
+          items:
+            type: object
+            properties:
+              label: { type: string, example: 数据来源：iFinD 行情 11-25 收盘 }
+              connector: { type: string, example: iFinD }
+              data_time: { type: string, example: '2026-11-20' }
+              degraded: { type: boolean, example: false, description: 是否免费兜底源（强制标注「数据可能延迟」） }
+        chain:
+          type: array
+          items: { type: string }
+          description: 六步链路留痕（意图识别/依赖校验/路由取数/强制打标/生成回答/输出拼接）
+          example: ['1 意图识别 · 个股对比 → 匹配「个股速读」技能（0.2s）', '2 依赖校验 · 需要行情连接器 → iFinD 已启用 ✓']
+        boundary_notice: { type: string, nullable: true, description: 命中禁区时的能力边界提示 }
+    Skill:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, example: 智能预警 }
+        official: { type: boolean, example: true }
+        enabled: { type: boolean }
+        description: { type: string }
+        depends: { type: array, items: { type: string }, example: [行情连接器（已启用）] }
+        usage_30d: { type: integer, example: 186 }
+    Bundle:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, example: 盯盘套件 }
+        audience: { type: string, example: 面向日常盯盘的用户 }
+        skills: { type: array, items: { type: string } }
+        connectors: { type: array, items: { type: string } }
+        byok_guide: { type: boolean, example: false }
+    Connector:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, example: ifind_mcp }
+        name: { type: string, example: iFinD MCP }
+        status: { type: string, enum: [已连接, 未配置, 已启用, 兜底] }
+        byok: { type: boolean, example: true }
+        latency: { type: string, example: 实时 }
+        coverage: { type: string, example: A股 · 港股 · 美股 · 宏观 }
+        health_today: { type: number, example: 99.2 }
+        route_priority: { type: integer, example: 1 }
+    Bot:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, example: 均线趋势跟踪 · 招商银行 }
+        env: { type: string, enum: [模拟盘, 实盘条件单] }
+        status: { type: string, enum: [运行中, 已暂停, 已熔断, 已终止] }
+        sim_return_pct: { type: number, example: 12.4 }
+        max_drawdown: { type: string, example: -5.8% }
+        win_rate: { type: string, example: 58% }
+        running_days: { type: integer, example: 42 }
+        pause_reason: { type: string, nullable: true }
+        circuit_breaker:
+          type: object
+          nullable: true
+          properties:
+            daily_loss: { type: string, example: -0.6% }
+            consecutive_stops: { type: string, example: 0 次 }
+            gap: { type: string, example: -1.2% }
+        promotion:
+          type: object
+          nullable: true
+          description: 模拟→实盘转化进度（连续达标 20/30 交易日等）
+          properties:
+            consecutive_days: { type: integer, example: 20 }
+            required_days: { type: integer, example: 30 }
+            checks:
+              type: array
+              items: { type: string }
+              example: ['✓ 最大回撤 -5.8% ≤ 5% 红线', '✓ 胜率 58%、盈亏比 1.6 达标']
+    Expert:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string, example: 盯盘助手 }
+        avatar: { type: string, example: 盯 }
+        official: { type: boolean, example: true }
+        scenario: { type: string, example: 盯盘交易 }
+        persona: { type: string, example: 你的「看盘搭档」，只讲变化不讲废话 }
+        skills: { type: array, items: { type: string }, example: [智能预警, 异动归因, 情绪解读] }
+        usage: { type: string, example: 使用 3.2k · 分享 486 · 累计会话 12.4k }
+        team: { type: boolean, example: false, description: 是否为会诊团 }
+    Consult:
+      type: object
+      properties:
+        consult_id: { type: string }
+        team_id: { type: string, example: 交易分析团队 }
+        question: { type: string }
+        status: { type: string, example: 已完成 }
+        elapsed: { type: string, example: 8.2s }
+        routing:
+          type: array
+          items:
+            type: object
+            properties:
+              sub_question: { type: string, example: 当前市场情绪状态如何？ }
+              assignee: { type: string, example: 盯盘助手 }
+        answers:
+          type: array
+          items:
+            type: object
+            properties:
+              member: { type: string }
+              answers_sub: { type: string }
+              content: { type: string }
+              stance: { type: string, example: 偏谨慎 }
+              source: { type: string, example: iFinD 行情与资金流 · 2026-11-25 }
+        summary:
+          type: object
+          properties:
+              by: { type: string, example: 团长汇总 }
+              content: { type: string }
+              divergence_flag: { type: boolean, example: true, description: 存在成员分歧，强制呈现 }
+              divergence_detail: { type: string, nullable: true }
+              gate_record: { type: string, nullable: true, description: 闸门拦截记录（如虚假共识被重写） }
+    NotificationSettings:
+      type: object
+      properties:
+        merge_push: { type: boolean, example: true, description: 同一股票多条同时触发合并为一条 }
+        quiet_hours: { type: string, example: 12:30-15:00 }
+        smart_denoise: { type: boolean, example: true, description: 密集触发后自动建议放宽阈值或暂停 }
+        daily_digest: { type: boolean, example: false, description: 每日摘要模式（盘中不推送，收盘发汇总） }
