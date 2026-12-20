@@ -206,8 +206,31 @@ async def create_task(
 
     await task_ws_hub.broadcast_task(user_id, doc)
     if spawn:
-        asyncio.create_task(run_task(task_id))
+        if not await _try_dispatch_to_scheduler(task_id):
+            asyncio.create_task(run_task(task_id))
     return _to_response(doc)
+
+
+async def _try_dispatch_to_scheduler(task_id: str) -> bool:
+    """若独立调度 Worker 在线则投递到可靠队列（Web 重启不丢任务），否则降级进程内执行"""
+    try:
+        from scheduler.dispatcher import JobDispatcher
+        from scheduler.jobs import register_all_jobs
+        from scheduler.registry import job_registry
+
+        if not job_registry.list_specs():
+            register_all_jobs(job_registry)
+        dispatcher = JobDispatcher(registry=job_registry)
+        if await dispatcher.has_live_worker():
+            task_id_new = await dispatcher.dispatch(
+                "analysis_task_run",
+                {"task_id": task_id},
+                idempotency_key=f"analysis_task_run:{task_id}",
+            )
+            return task_id_new is not None
+    except Exception as exc:
+        logger.debug("调度队列不可用，降级进程内执行 %s: %s", task_id, exc)
+    return False
 
 
 async def _update_task(task_id: str, updates: Dict[str, Any], broadcast: bool = True) -> Optional[Dict[str, Any]]:

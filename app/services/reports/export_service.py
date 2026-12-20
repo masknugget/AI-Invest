@@ -93,10 +93,33 @@ async def request_export(report_id: str, user_id: str, mode: str = "plain") -> R
         if doc and doc.get("status") == "done":
             return ReportExportResponse(export_id=export_id, status="done", download_url=doc.get("download_url"))
 
-    # PDF 引擎不可用或需后台生成时，返回 processing，由调用方轮询/重试下载
+    # PDF 引擎不可用或需后台生成时，返回 processing；优先投递独立调度进程池，无 Worker 时进程内降级
     if not report_exporter.pdfkit_available:
-        asyncio.create_task(_run_export(export_id, report))
+        if not await _try_dispatch_pdf_export(export_id, report_id, user_id, mode):
+            asyncio.create_task(_run_export(export_id, report))
     return ReportExportResponse(export_id=export_id, status="processing", download_url=None)
+
+
+async def _try_dispatch_pdf_export(export_id: str, report_id: str, user_id: str, mode: str) -> bool:
+    try:
+        from scheduler.dispatcher import JobDispatcher
+        from scheduler.jobs import register_all_jobs
+        from scheduler.registry import job_registry
+
+        if not job_registry.list_specs():
+            register_all_jobs(job_registry)
+        dispatcher = JobDispatcher(registry=job_registry)
+        if await dispatcher.has_live_worker():
+            return bool(
+                await dispatcher.dispatch(
+                    "report_pdf_export",
+                    {"export_id": export_id, "report_id": report_id, "user_id": user_id, "mode": mode},
+                    idempotency_key=f"report_pdf_export:{export_id}",
+                )
+            )
+    except Exception as exc:
+        logger.debug("PDF 导出投递调度队列失败，降级进程内执行: %s", exc)
+    return False
 
 
 async def get_export_file(export_id: str, user_id: str) -> Tuple[Path, str]:

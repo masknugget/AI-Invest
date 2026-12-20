@@ -97,9 +97,17 @@ AI-Invest/
 │   │   ├── operation_log_middleware.py  # 操作日志
 │   │   └── request_id.py         # 请求 ID / trace_id 追踪
 │   ├── utils/                    # 工具函数（report_exporter / api_key_utils 等）
-│   └── worker/                   # 后台工作进程
-│       ├── batch_recommendation_worker.py / analysis_worker.py    # 原有任务
-│       └── alert_scanner.py / review_scheduler.py / bot_runner.py # v1 预警/复盘/Bot 调度
+│   └── worker/                   # 原有后台工作进程与内嵌调度（仅 V1_INLINE_SCHEDULER_ENABLED=true 时启用）
+├── scheduler/                    # 【独立任务调度系统】与 app 并列，控制面与执行面分离
+│   ├── __main__.py               # 入口：python -m scheduler --role all|scheduler|worker / --list / --run-once
+│   ├── config.py                 # 队列、并发、锁 TTL、重试与集合配置（ENV 优先）
+│   ├── leader.py                 # Redis Leader 选举与分布式锁（多实例仅一个触发定时任务）
+│   ├── calendar.py               # 交易日历与交易时段（可选 exchange_calendars，内置降级日历）
+│   ├── registry.py               # JobSpec 任务注册表，支持 MongoDB scheduled_jobs 覆盖
+│   ├── dispatcher.py             # 任务投递、幂等键去重、延迟队列与存活 Worker 探测
+│   ├── worker.py                 # 优先级消费、租约回收、Tenacity 重试、进程池隔离、优雅停机
+│   ├── retry.py                  # job_runs 留痕、指数退避重试、死信队列（DLQ）与站内告警
+│   └── jobs/                     # 任务装配（alerts / reviews / bots / reports / market_sync）
 ├── tradingagents/                # 多智能体核心模块
 │   ├── agents/                   # 智能体定义（analysts / managers / researchers / utils）
 │   ├── graph/                    # LangGraph 工作流（trading_graph.py / setup.py 等）
@@ -167,6 +175,25 @@ python -m app.main
 # 或使用 uvicorn 直接启动
 uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
+
+### 独立任务调度系统启动（scheduler/）
+
+Web 进程默认**不再内嵌启动定时器**（避免多 worker / `--reload` 重复触发），定时与异步任务由独立的 `scheduler/` 进程承担：
+
+```bash
+# 1. 单机/本地开发：同时启动定时控制面（自动选主）与执行 Worker
+python -m scheduler --role all
+
+# 2. 生产多副本部署：控制面可启动多实例（Redis 选主，仅 Leader 触发），Worker 可水平扩容
+python -m scheduler --role scheduler
+python -m scheduler --role worker
+
+# 3. 运维常用命令
+python -m scheduler --list                                  # 查看已注册任务
+python -m scheduler --run-once daily_review_pregenerate     # 手动补跑一次任务
+```
+
+> 可选环境变量：`SCHEDULER_WORKER_CONCURRENCY`（默认 4）、`SCHEDULER_SYNC_POOL_SIZE`（默认 2）、`EXTRA_MARKET_HOLIDAYS`（补充休市日 `YYYY-MM-DD`）。本地单进程调试如需内嵌旧定时器，可设 `V1_INLINE_SCHEDULER_ENABLED=true`。
 
 ### 前端启动
 
@@ -247,6 +274,7 @@ npm run build
 | 统一对话 / 专家 / 会诊 | `chat_sessions`、`consult_records` |
 | 预警与复盘 | `alert_rules`、`alert_triggers`、`alert_deferred`、`daily_reviews`、`overnight_reviews`、`weekly_review_items` |
 | 模拟盘 Bot / 条件单 / 分享 | `paper_bots`、`bot_execution_logs`、`broker_orders`、`share_events` |
+| 独立任务调度 | `job_runs`、`scheduled_jobs` |
 
 ## 测试
 
@@ -264,7 +292,8 @@ tests/
     ├── test_phase2_v1.py   # 自选持仓、智能看板、/ws/dashboard、报告读取/导出
     ├── test_phase3_v1.py   # 任务配额/取消、/ws/tasks、专项/白话报告、财务自检、/chat、/ws/chat
     ├── test_phase4_v1.py   # 预警解析/回测/扫描、/ws/alerts、技能审计/搜索、套件 Saga、复盘
-    └── test_phase5_v1.py   # 专家、会诊闸门与 /ws/consults、Bot 编译/撮合/熔断、条件单、分享
+    ├── test_phase5_v1.py   # 专家、会诊闸门与 /ws/consults、Bot 编译/撮合/熔断、条件单、分享
+    └── test_scheduler.py   # 独立调度系统：选主、幂等投递、重试/DLQ、租约回收、非交易日跳过
 ```
 
 ### 运行测试
@@ -348,6 +377,7 @@ PRIORITY_LOW = 10      # 后台定时任务
 5. **共用纯规则引擎**：预警回测、盘中扫描、模拟盘 Bot 信号统一调用 `app/services/rules/condition_evaluator.py`，技术指标复用 `tradingagents/utils/indicators.py`。
 6. **LLM 调用规范**：v1 新代码统一使用 `app/services/llm/client.py`（ENV > DB 配置，严禁硬编码 API Key）；免责声明与合规文案由服务端拼接，不经 LLM。
 7. **数值口径**：`change_pct` 全站统一输出小数（如 `-0.0042` 表示 `-0.42%`）；持仓 `pnl_pct` 按契约输出百分数（如 `5.3` 表示 `+5.3%`）。
+8. **定时与异步任务**：新增定时/队列任务在 `scheduler/jobs/` 中通过 `registry.job(...)` 注册，业务逻辑仍放在 `app/services/`；同步阻塞任务（如 PDF/回测）设置 `run_in_process=True` 放入进程池；API 投递任务优先走 `JobDispatcher`（带幂等键），无存活 Worker 时降级进程内执行。
 
 ## 故障排查
 

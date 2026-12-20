@@ -212,20 +212,26 @@ async def lifespan(app: FastAPI):
 
     logger.info("TradingAgents FastAPI backend started")
 
-    # v1 预警扫描与复盘预生成调度器（增量追加，失败不影响主服务启动）
-    from app.worker.alert_scanner import start_alert_scanner, stop_alert_scanner
-    from app.worker.review_scheduler import start_review_scheduler
-    from app.worker.bot_runner import start_bot_runner, stop_bot_runner
+    # v1 定时任务已迁移至独立进程 scheduler/（生产/开发请运行 python -m scheduler --role all）。
+    # 仅在本地单进程调试时可通过 V1_INLINE_SCHEDULER_ENABLED=true 内嵌启动，避免多副本重复触发。
+    import os
 
-    start_alert_scanner(interval_seconds=60)
-    start_review_scheduler()
-    start_bot_runner()
+    _inline_scheduler_enabled = os.getenv("V1_INLINE_SCHEDULER_ENABLED", "false").lower() == "true"
+    if _inline_scheduler_enabled:
+        from app.worker.alert_scanner import start_alert_scanner, stop_alert_scanner
+        from app.worker.review_scheduler import start_review_scheduler
+        from app.worker.bot_runner import start_bot_runner, stop_bot_runner
+
+        start_alert_scanner(interval_seconds=60)
+        start_review_scheduler()
+        start_bot_runner()
 
     try:
         yield
     finally:
-        stop_alert_scanner()
-        stop_bot_runner()
+        if _inline_scheduler_enabled:
+            stop_alert_scanner()
+            stop_bot_runner()
         await close_db()
         logger.info("TradingAgents FastAPI backend stopped")
 
