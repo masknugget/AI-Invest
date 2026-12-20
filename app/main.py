@@ -212,9 +212,20 @@ async def lifespan(app: FastAPI):
 
     logger.info("TradingAgents FastAPI backend started")
 
+    # v1 预警扫描与复盘预生成调度器（增量追加，失败不影响主服务启动）
+    from app.worker.alert_scanner import start_alert_scanner, stop_alert_scanner
+    from app.worker.review_scheduler import start_review_scheduler
+    from app.worker.bot_runner import start_bot_runner, stop_bot_runner
+
+    start_alert_scanner(interval_seconds=60)
+    start_review_scheduler()
+    start_bot_runner()
+
     try:
         yield
     finally:
+        stop_alert_scanner()
+        stop_bot_runner()
         await close_db()
         logger.info("TradingAgents FastAPI backend stopped")
 
@@ -338,6 +349,27 @@ async def root():
         "status": "running",
         "docs_url": "/docs" if settings.DEBUG else None
     }
+
+
+# ==================== 智能股票分析平台 /api/v1 接口（增量新增） ====================
+from fastapi.exceptions import RequestValidationError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from app.core.v1_response import (
+    V1Error,
+    v1_error_handler,
+    v1_http_exception_handler,
+    v1_request_validation_handler,
+)
+from app.routers.v1 import router as v1_router
+from app.routers import v1_ws
+
+app.add_exception_handler(V1Error, v1_error_handler)
+app.add_exception_handler(StarletteHTTPException, v1_http_exception_handler)
+app.add_exception_handler(RequestValidationError, v1_request_validation_handler)
+app.include_router(v1_router, prefix="/api/v1")
+# WebSocket 通道同时挂载到根路径 /ws/*（与接口文档 wss://host/ws/<channel> 对齐）
+app.include_router(v1_ws.router)
 
 
 if __name__ == "__main__":
