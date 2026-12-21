@@ -50,6 +50,7 @@ from app.services.consults.gatekeeper import enforce_gate, find_false_consensus
 from app.services.dashboard.hot_service import clear_hot_cache
 from app.services.dashboard.sentiment_engine import clear_sentiment_cache
 from app.services.dashboard.snapshot import clear_snapshot_cache
+from app.services.market_data.search_service import clear_search_cache
 from app.utils.timezone import now_tz
 
 try:
@@ -95,6 +96,7 @@ class Phase5V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
         self.db = FakeDatabase()
         self.redis = FakeRedis()
@@ -145,6 +147,7 @@ class Phase5V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
     async def _seed_bars(self, prices: List[float], start_price_open_gap: float = 0.0) -> None:
         base = datetime(2026, 10, 1)
@@ -442,9 +445,19 @@ class Phase5V1TestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checked, 71)
 
         # 验证 6 条 WebSocket 通道全部挂载
+        # fastapi>=0.130 的 include_router 生成 _IncludedRouter 惰性节点，需递归展开 original_router
         from app.routers.v1 import router as v1_router
 
-        ws_paths = {r.path for r in v1_router.routes if r.__class__.__name__ == "APIWebSocketRoute"}
+        def _iter_routes(routes):
+            for r in routes:
+                if r.__class__.__name__ == "_IncludedRouter":
+                    yield from _iter_routes(r.original_router.routes)
+                else:
+                    yield r
+
+        ws_paths = {
+            r.path for r in _iter_routes(v1_router.routes) if r.__class__.__name__ == "APIWebSocketRoute"
+        }
         for ch in ("quotes", "tasks", "dashboard", "alerts", "consults", "chat"):
             self.assertIn(f"/ws/{ch}", ws_paths)
 

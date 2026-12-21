@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 _SEARCH_CACHE: TTLCache = TTLCache(maxsize=4, ttl=300)
 
 
+def clear_search_cache() -> None:
+    """清空股票搜索缓存（供测试隔离与手动刷新使用，对齐 dashboard 的 clear_*_cache 模式）"""
+    _SEARCH_CACHE.clear()
+
+
 def _parse_list_date(value: Any) -> Optional[date]:
     if value is None:
         return None

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import get_mongo_db
 from app.models.watchlist import WatchItem, WatchlistListResponse
@@ -64,12 +64,19 @@ async def _merge_legacy_favorites(user_id: str, docs: List[Dict[str, Any]]) -> L
 
 
 async def _count_active_alerts(user_id: str, full_codes: List[str]) -> Dict[str, int]:
+    """统计「生效中」预警规则数（对齐预警中心口径：排除已暂停与已过期；expires_at 缺失/None 视为长期有效）"""
     counts = {c: 0 for c in full_codes}
     try:
         db = get_mongo_db()
         if "alert_rules" in await db.list_collection_names():
+            now = now_tz()
             cursor = db["alert_rules"].find(
-                {"user_id": user_id, "code": {"$in": full_codes}, "enabled": True},
+                {
+                    "user_id": user_id,
+                    "code": {"$in": full_codes},
+                    "enabled": True,
+                    "$or": [{"expires_at": None}, {"expires_at": {"$gt": now}}],
+                },
                 {"code": 1},
             )
             async for row in cursor:
@@ -102,24 +109,30 @@ async def get_watchlist(
     docs = await db[WATCHLISTS_COLLECTION].find({"user_id": user_id}).to_list(length=1000)
     docs = await _merge_legacy_favorites(user_id, docs)
 
-    if group and group.strip() and group.strip() != "全部":
-        docs = [d for d in docs if (d.get("group") or DEFAULT_GROUP) == group.strip()]
+    # 规范化代码并成对保留 (doc, norm)，剔除脏数据，保证 total、分页窗口与聚合行情一一对应（防止 zip 错位）
+    pairs: List[Tuple[Dict[str, Any], NormalizedSymbol]] = []
+    for d in docs:
+        raw_code = str(d.get("code") or "").strip()
+        try:
+            pairs.append((d, normalize_stock_code(raw_code)))
+        except ValueError:
+            logger.warning("自选列表跳过非法代码记录: user_id=%s code=%r", user_id, d.get("code"))
 
-    docs.sort(key=lambda d: d.get("created_at") or now_tz(), reverse=True)
-    total = len(docs)
+    group_name = (group or "").strip()
+    if group_name and group_name != "全部":
+        pairs = [pair for pair in pairs if (pair[0].get("group") or DEFAULT_GROUP) == group_name]
+
+    pairs.sort(key=lambda pair: pair[0].get("created_at") or now_tz(), reverse=True)
+    total = len(pairs)
     start = (page - 1) * page_size
-    page_docs = docs[start : start + page_size]
+    page_pairs = pairs[start : start + page_size]
     groups = await get_groups(user_id)
 
-    if not page_docs:
+    if not page_pairs:
         return WatchlistListResponse(total=total, items=[], groups=groups, page=page, page_size=page_size)
 
-    norms: List[NormalizedSymbol] = []
-    for d in page_docs:
-        try:
-            norms.append(normalize_stock_code(str(d.get("code"))))
-        except ValueError:
-            continue
+    page_docs = [pair[0] for pair in page_pairs]
+    norms = [pair[1] for pair in page_pairs]
 
     full_codes = [n.full_code for n in norms]
     symbols = [n.symbol for n in norms]

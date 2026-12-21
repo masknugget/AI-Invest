@@ -10,10 +10,11 @@ from scheduler.registry import JobRegistry
 
 
 def register_all_jobs(registry: JobRegistry) -> None:
-    from scheduler.jobs import alerts, bots, market_sync, reports, reviews
+    from scheduler.jobs import alerts, bots, dashboard, market_sync, reports, reviews
 
     alerts.register(registry)
     reviews.register(registry)
     bots.register(registry)
     reports.register(registry)
     market_sync.register(registry)
+    dashboard.register(registry)

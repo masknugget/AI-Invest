@@ -17,11 +17,7 @@ from app.models.dashboard import (
 )
 from app.routers.auth_db import get_current_user
 from app.services.dashboard.config_service import dashboard_config_service
-from app.services.dashboard.hot_service import get_hot_stocks
-from app.services.dashboard.market_service import get_market_overview
-from app.services.dashboard.moves_service import get_intraday_moves
-from app.services.dashboard.sector_service import get_sector_performance
-from app.services.dashboard.sentiment_engine import get_market_sentiment
+from app.services.dashboard.precompute_service import load_card
 
 router = APIRouter()
 
@@ -44,7 +40,7 @@ async def get_dashboard_markets(
     market: MarketType = Query(..., description="市场：cn / hk / us"),
     user: dict = Depends(get_current_user),
 ) -> DashboardMarketsResponse:
-    return await get_market_overview(market, user["id"])
+    return await load_card(market, "markets", user["id"])
 
 
 @router.get("/dashboard/sectors", response_model=DashboardSectorsResponse, summary="板块表现")
@@ -52,7 +48,7 @@ async def get_dashboard_sectors(
     market: MarketType = Query(..., description="市场：cn / hk / us"),
     user: dict = Depends(get_current_user),
 ) -> DashboardSectorsResponse:
-    return await get_sector_performance(market, user["id"])
+    return await load_card(market, "sectors", user["id"])
 
 
 @router.get("/dashboard/sentiment", response_model=DashboardSentimentResponse, summary="市场情绪雷达（六维评分）")
@@ -60,7 +56,7 @@ async def get_dashboard_sentiment(
     market: MarketType = Query(..., description="市场：cn / hk / us"),
     user: dict = Depends(get_current_user),
 ) -> DashboardSentimentResponse:
-    return await get_market_sentiment(market, user["id"])
+    return await load_card(market, "sentiment", user["id"])
 
 
 @router.get("/dashboard/moves", response_model=DashboardMovesResponse, summary="盘中异动监控")
@@ -68,7 +64,7 @@ async def get_dashboard_moves(
     market: MarketType = Query(..., description="市场：cn / hk / us"),
     user: dict = Depends(get_current_user),
 ) -> DashboardMovesResponse:
-    return await get_intraday_moves(market, user["id"])
+    return await load_card(market, "moves", user["id"])
 
 
 @router.get("/dashboard/hot", response_model=DashboardHotResponse, summary="热门股票热度榜")
@@ -76,4 +72,4 @@ async def get_dashboard_hot(
     market: MarketType = Query(..., description="市场：cn / hk / us"),
     user: dict = Depends(get_current_user),
 ) -> DashboardHotResponse:
-    return await get_hot_stocks(market, user["id"])
+    return await load_card(market, "hot", user["id"])

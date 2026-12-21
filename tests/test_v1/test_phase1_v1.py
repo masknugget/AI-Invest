@@ -35,6 +35,7 @@ from app.routers.auth_db import get_current_user
 from app.routers.v1 import router as v1_router
 from app.services.connectors.crypto import decrypt_credential, encrypt_credential, mask_credential
 from app.services.market_data.pinyin_utils import to_pinyin_initials
+from app.services.market_data.search_service import clear_search_cache
 from app.services.market_data.symbol_utils import format_market_cap, normalize_stock_code
 
 try:
@@ -68,6 +69,8 @@ def create_test_app() -> FastAPI:
 
 class Phase1V1TestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        clear_search_cache()
+
         self.db = FakeDatabase()
         self.redis = FakeRedis()
         self.client_wrapper = FakeMongoClient(self.db)
@@ -177,6 +180,7 @@ class Phase1V1TestCase(unittest.IsolatedAsyncioTestCase):
         self.app.dependency_overrides.clear()
         for p in reversed(self._patches):
             p.stop()
+        clear_search_cache()
 
     # ---------- 工具函数 ----------
 

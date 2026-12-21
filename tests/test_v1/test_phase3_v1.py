@@ -47,6 +47,7 @@ from app.services.chat.guardrails import DISCLAIMER, check_boundary, enforce_out
 from app.services.dashboard.hot_service import clear_hot_cache
 from app.services.dashboard.sentiment_engine import clear_sentiment_cache
 from app.services.dashboard.snapshot import clear_snapshot_cache
+from app.services.market_data.search_service import clear_search_cache
 from app.services.reports import plain_rewriter, section_generator
 from app.services.rules.financial_checks import evaluate_financial_rules
 from app.utils.timezone import now_tz
@@ -94,6 +95,7 @@ class Phase3V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
         self.db = FakeDatabase()
         self.redis = FakeRedis()
@@ -202,6 +204,7 @@ class Phase3V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
     async def _wait_task(self, task_id: str, timeout: float = 3.0) -> Dict[str, Any]:
         deadline = asyncio.get_event_loop().time() + timeout

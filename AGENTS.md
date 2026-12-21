@@ -107,7 +107,7 @@ AI-Invest/
 │   ├── dispatcher.py             # 任务投递、幂等键去重、延迟队列与存活 Worker 探测
 │   ├── worker.py                 # 优先级消费、租约回收、Tenacity 重试、进程池隔离、优雅停机
 │   ├── retry.py                  # job_runs 留痕、指数退避重试、死信队列（DLQ）与站内告警
-│   └── jobs/                     # 任务装配（alerts / reviews / bots / reports / market_sync）
+│   └── jobs/                     # 任务装配（alerts / reviews / bots / reports / market_sync / dashboard）
 ├── tradingagents/                # 多智能体核心模块
 │   ├── agents/                   # 智能体定义（analysts / managers / researchers / utils）
 │   ├── graph/                    # LangGraph 工作流（trading_graph.py / setup.py 等）
@@ -269,7 +269,7 @@ npm run build
 | 连接器 / 技能 / 套件 | `connectors`、`connector_call_metrics`、`user_skills`、`user_bundles` |
 | 基础配置 | `notification_settings`、`analysis_configs` |
 | 自选与持仓 | `watchlists`、`watchlist_groups`、`portfolios` |
-| 智能看板 | `dashboard_configs` |
+| 智能看板 | `dashboard_configs`、`dashboard_metrics`（五指标预计算，scheduler 每 60s 覆盖写，API/WS 优先读、过期回退实时） |
 | 任务与报告 | `v1_analysis_tasks`、`v1_reports`、`report_exports`、`report_plain_cache` |
 | 统一对话 / 专家 / 会诊 | `chat_sessions`、`consult_records` |
 | 预警与复盘 | `alert_rules`、`alert_triggers`、`alert_deferred`、`daily_reviews`、`overnight_reviews`、`weekly_review_items` |

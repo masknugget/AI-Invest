@@ -49,7 +49,8 @@ from app.services.bundles import installer as bundle_installer
 from app.services.dashboard.hot_service import clear_hot_cache
 from app.services.dashboard.sentiment_engine import clear_sentiment_cache
 from app.services.dashboard.snapshot import clear_snapshot_cache
-from app.services.review import overnight_service
+from app.services.market_data.search_service import clear_search_cache
+from app.services.review import daily_service, overnight_service
 from app.services.rules.condition_evaluator import build_context_at, evaluate_condition, prepare_indicator_frame
 from app.services.skills.audit_service import record_skill_call
 from app.utils.timezone import now_tz
@@ -117,6 +118,7 @@ class Phase4V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
         self.db = FakeDatabase()
         self.redis = FakeRedis()
@@ -196,6 +198,7 @@ class Phase4V1TestCase(unittest.IsolatedAsyncioTestCase):
         clear_snapshot_cache()
         clear_sentiment_cache()
         clear_hot_cache()
+        clear_search_cache()
 
     # ---------- B4.1 条件引擎 / 解析 / 回测 / CRUD ----------
 
@@ -350,9 +353,12 @@ class Phase4V1TestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rule_after["status"], "已触发并自动暂停")
 
         # 2. 非静默时段 + 合并推送：同股两条同时触发合并为一帧
+        # 静默窗口按「当前时间 + 2 小时」起 1 小时动态计算，避免真实时刻落在硬编码窗口（如午休 12:30-13:00）内时测试必挂
+        quiet_start = (now_tz() + timedelta(hours=2)).strftime("%H:%M")
+        quiet_end = (now_tz() + timedelta(hours=3)).strftime("%H:%M")
         await self.http.put(
             "/api/v1/notification/settings",
-            json={"merge_push": True, "quiet_hours": "12:30-13:00", "smart_denoise": True, "daily_digest": False},
+            json={"merge_push": True, "quiet_hours": f"{quiet_start}-{quiet_end}", "smart_denoise": True, "daily_digest": False},
         )
         for _ in range(2):
             await create_rule(
@@ -469,9 +475,11 @@ class Phase4V1TestCase(unittest.IsolatedAsyncioTestCase):
                 "triggered_at": now,
             }
         )
-        resp = await self.http.get("/api/v1/review/daily")
-        self.assertEqual(resp.status_code, 200)
-        daily = resp.json()
+        # 显式关闭 LLM：防开发机配置了 LLM 环境变量时测试真调外部 API（agent 化后 daily 也走 review_agent）
+        with patch.object(daily_service, "resolve_llm_config", new=AsyncMock(return_value=None)):
+            resp = await self.http.get("/api/v1/review/daily")
+            self.assertEqual(resp.status_code, 200)
+            daily = resp.json()
         for col in ("今日触发", "有效触发", "失效触发", "漏触发"):
             self.assertIn(col, daily["columns"])
         self.assertIn("招商银行", daily["columns"]["今日触发"])

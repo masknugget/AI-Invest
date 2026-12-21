@@ -19,11 +19,7 @@ from fastapi import WebSocket
 from app.core.v1_response import V1Error
 from app.models.dashboard import DashboardCard
 from app.services.dashboard.config_service import DEFAULT_CARDS, dashboard_config_service
-from app.services.dashboard.hot_service import get_hot_stocks
-from app.services.dashboard.market_service import get_market_overview
-from app.services.dashboard.moves_service import get_intraday_moves
-from app.services.dashboard.sector_service import get_sector_performance
-from app.services.dashboard.sentiment_engine import get_market_sentiment
+from app.services.dashboard.precompute_service import load_card
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -44,7 +40,7 @@ async def build_dashboard_cards(user_id: str, market: str) -> List[Dict[str, Any
         try:
             if cid in {"index_overview", "spx", "ixic", "dji", "hxc", "vix", "sh000001", "sz399001", "sz399006", "sh000300", "hsi", "hstech"}:
                 if overview is None:
-                    overview = await get_market_overview(market, user_id)
+                    overview = await load_card(market, "markets", user_id)
                 if cid == "index_overview":
                     for idx in overview.indices:
                         cards.append(
@@ -80,7 +76,7 @@ async def build_dashboard_cards(user_id: str, market: str) -> List[Dict[str, Any
                         )
             elif cid in {"sentiment_radar", "sentiment"}:
                 try:
-                    sent = await get_market_sentiment(market, user_id)
+                    sent = await load_card(market, "sentiment", user_id)
                     cards.append(
                         {
                             "id": "sentiment",
@@ -93,7 +89,7 @@ async def build_dashboard_cards(user_id: str, market: str) -> List[Dict[str, Any
                 except V1Error as exc:
                     cards.append({"id": "sentiment", "status": exc.code, "message": exc.message})
             elif cid == "sector_strength":
-                sec = await get_sector_performance(market, user_id)
+                sec = await load_card(market, "sectors", user_id)
                 cards.append(
                     {
                         "id": cid,
@@ -103,10 +99,10 @@ async def build_dashboard_cards(user_id: str, market: str) -> List[Dict[str, Any
                     }
                 )
             elif cid == "intraday_moves":
-                moves = await get_intraday_moves(market, user_id)
+                moves = await load_card(market, "moves", user_id)
                 cards.append({"id": cid, "count": moves.count, "items": [m.model_dump() for m in moves.items]})
             elif cid == "hot_stocks":
-                hot = await get_hot_stocks(market, user_id)
+                hot = await load_card(market, "hot", user_id)
                 cards.append({"id": cid, "source": hot.source, "items": [h.model_dump() for h in hot.items]})
             else:
                 cards.append({"id": cid, "title": card.title, "market": card.market, "status": "configured"})
